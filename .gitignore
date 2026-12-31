@@ -1,0 +1,13 @@
+# Firmware binaries (never commit proprietary 8BitDo / JieLi images)
+*.dat
+*.bin
+*.asm
+
+# Compiled tools & external dependencies
+flash_8bitdo_jl
+gamepad_diag
+pi32v2-isa/
+__pycache__/
+*.pyc
+.DS_Store
+AGENTS.md
