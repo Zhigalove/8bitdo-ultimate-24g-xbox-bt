@@ -26,8 +26,11 @@ This patch transforms the controller into:
 - **Xbox / Home button:** dedicated `Report 0x02` sent on its own L2CAP tick, with state cleanly reset on disconnect
 - **Dual rumble motors:** mapped from Xbox `Output Report 0x03` to the controller's left (strong) and right (weak) motors
 - **Native battery indicator:** `Report 0x04` (`0x88..0x8B`), sent ~2 seconds after Bluetooth connect (once host drivers finish initializing) and thereafter strictly on charge-level change (zero skipped gameplay frames)
-- **Configurable BT polling rate (`--bt-rate 67|120|150`, default `150`):** raises the `Timer0` BT divider from stock `9` (66.7 Hz) to `4` (150 Hz) / `5` (120 Hz). Because the firmware gates sends on `hci_can_send_acl_packet_now()`, hosts with fast ACL intervals (Windows/Linux) benefit from higher polling rates while hosts enforcing 15 ms ACL slots (macOS) stay jitter-free.
-- **8BitDo Ultimate Software compatible:** USB `2DC8:3012` protocol, profiles, back paddles (`P1`/`P2`), macros, and curves remain fully intact (applied before the BT packer). **Do not run firmware updates from 8BitDo Ultimate Software**, or it will overwrite the custom firmware with stock.
+- **Configurable BT polling rate & HCI sniff interval (`--bt-rate 67|120|150|200|300`, default `300`; `--bt-sniff 8|10|12|16|24`, default `10`):** lowers the `Hid_EnableSniff` interval from stock `24` slots (15.0 ms / 66.7 Hz) to `10` slots (6.25 ms) and raises the `Timer0` BT tick divider from stock `9` to `2` (3.33 ms, gated by `hci_can_send_acl_packet_now()`). Verified on Windows 11 (`MediaTek RZ616`) at **~92.8 Hz** (11.2 ms median, 11.5 ms p99, 0 disconnects — on par with 8BitDo Pro 2 BT XInput), and automatically scales up to 133–160 Hz on BT adapters that grant 6.25–7.5 ms sniff windows (macOS `bluetoothd` enforces 15 ms for game controllers regardless).
+- **8BitDo Ultimate Software compatible:** USB `2DC8:3012` protocol, profiles, back paddles (`P1`/`P2`), macros, and curves remain fully intact (applied before the BT packer).
+  - **Note on 2.4G dongles:** Unplug any 8BitDo 2.4G USB receivers (`2DC8:3106` / `3013`) while configuring the controller over USB, otherwise 8BitDo Ultimate Software prioritizes `PID 0x3013` over wired `PID 0x3012` and gets stuck in a D-mode switching loop.
+  - **Note on D-mode profiles:** Over USB in `D` mode, Ultimate Software opens the Android profile view (where the Vibration tab is hidden in the UI), while the firmware still runs rumble at full 100% power by default and applies all button/paddle/stick/trigger settings from the `D` profile slots.
+  - **Do not run firmware updates from 8BitDo Ultimate Software**, or it will overwrite the custom firmware with stock.
 
 ## Supported Hardware
 
@@ -117,12 +120,14 @@ Put the controller back into bootloader mode (`Home` hold 8–10s -> hold `L1 + 
 
 - **SoC:** Zhuhai JieLi `AC695x` (`BR22/BR23`, `pi32v2` ISA), 512 KB SPI flash (`0x80000`), JLFS container.
 - **Encryption:** Root directory (`0x0020..0x009f`) uses JieLi `ENC` (`0xFFFF`); application area (`0x4000+`) uses JieLi `SFC` (32-byte blocks, key `0x2F1B`).
-- **Flash layout:** All new data (589-byte Xbox `045E:02FD` BT HID SDP record + 334-byte HID Report Descriptor, `xbox_bt_send_report`, and `xbox_bt_rumble_hook`) fits inside the unused `0xFF` tail `0x52ab8..0x53000` (XIP `0x01e52ab8..0x01e53000`) within the original `0x57000` payload — no partition shifts, `cfg_tool.bin`, `tone`, `VM`, `BTIF`, and `USERIF` stay untouched.
+- **Flash layout:** All new data (561-byte Xbox `045E:02E0` / 589-byte `045E:02FD` BT HID SDP record + HID Report Descriptor, `xbox_bt_send_report`, and `xbox_bt_rumble_hook`) fits inside the unused `0xFF` tail `0x52ab8..0x53000` (XIP `0x01e52ab8..0x01e53000`) within the original `0x57000` payload — no partition shifts, `cfg_tool.bin`, `tone`, `VM`, `BTIF`, and `USERIF` stay untouched.
 - **Hooks:**
   - `app[0x18e4c]`: BT device name -> `"Xbox Wireless Controller"`
-  - `app[0x47e10]`: BT PnP SDP -> `VID 0x045E`, `PID 0x02FD`, `ver 0x0903`
+  - `app[0x47e10]`: BT PnP SDP -> `VID 0x045E`, `PID 0x02E0` (default) or `0x02FD`, `ver 0x0903`
   - `app[0x0b284]`: BT HID SDP pointer -> `0x01e52ab8`
-  - `RAM 0x02001658` (`app[0x451cc]`): hooks the 67 Hz BT report packer after `0x0d8b4` (profile/calibration pipeline) -> `xbox_bt_send_report` (`0x01e52d10`), strictly one `hid_l2cap_send()` per tick
+  - `app[0x0a678..0x0a67c]`: `Hid_EnableSniff` max/min sniff interval -> `10` slots (`6.25 ms`, configurable via `--bt-sniff`)
+  - `RAM 0x02000d14` (`app[0x44888]`): `Timer0` BT tick divider -> `2` (`300 Hz` tick, configurable via `--bt-rate`)
+  - `RAM 0x02001658` (`app[0x451cc]`): hooks the BT report packer after `0x0d8b4` (profile/calibration pipeline) -> `xbox_bt_send_report` (`0x01e52d10`), strictly one `hid_l2cap_send()` per tick
   - `app[0x08b02]`: hooks incoming BT HID `0xA2` output handler -> `xbox_bt_rumble_hook` (`0x01e52ec0`), maps Xbox rumble `Report 0x03` to `b[0x8050+12/13]`
 
 ## Credits

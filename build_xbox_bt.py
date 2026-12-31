@@ -17,7 +17,8 @@ Features:
   full 0x0000..0xFFFF travel, zero added deadzone), 10-bit analog triggers (LT/RT),
   Xbox/Home button (Report 0x02), dual rumble motors (Output Report 0x03), native battery
   status (Report 0x04, sent strictly on connect and on charge-level change — zero skipped
-  gameplay frames), selectable BT polling rate (67 / 120 / 150 Hz).
+  gameplay frames), configurable BT polling rate (67 / 120 / 150 / 200 / 300 Hz) and
+  Bluetooth HCI sniff interval (8 / 10 / 12 / 16 / 24 slots).
 - USB 2DC8:3012 protocol and 8BitDo Ultimate Software profiles (back paddles P1/P2,
   macros, curves) remain intact.
 - Bootloader (uboot.boot, 0x0000..0x3fff) and root JLFS directory are never modified.
@@ -740,8 +741,10 @@ def main():
                         help='Path to jvitkauskas/pi32v2-isa checkout')
     parser.add_argument('--profile', choices=['02e0', '02fd'], default='02e0',
                         help='Xbox BT profile: 02e0 (compact 10-btn, max compatibility incl. Unity/macOS, default) or 02fd (FW 4.8+ sparse 15-btn)')
-    parser.add_argument('--bt-rate', type=int, choices=[67, 120, 150], default=150,
-                        help='Bluetooth HID polling rate in Hz (stock=67, Xbox-like=120, fast=150; default: 150)')
+    parser.add_argument('--bt-rate', type=int, choices=[67, 120, 150, 200, 300], default=300,
+                        help='Bluetooth HID timer tick rate in Hz (stock=67/div9, 120/div5, 150/div4, 200/div3, 300/div2; default: 300)')
+    parser.add_argument('--bt-sniff', type=int, choices=[8, 10, 12, 16, 24], default=10,
+                        help='Bluetooth HCI sniff interval in 0.625ms slots (stock=24/15ms, 16/10ms, 12/7.5ms, 10/6.25ms, 8/5ms; default: 10)')
     parser.add_argument('--disasm', action='store_true',
                         help='Print full disassembly of generated patch functions')
     args = parser.parse_args()
@@ -813,20 +816,27 @@ def main():
     assert dec[APP_OFF + 0x47E6E:APP_OFF + 0x47E70] == b'\x01\x00'
     assert dec[APP_OFF + 0x0B284:APP_OFF + 0x0B28A] == bytes.fromhex('c0ffec4ae201')
     assert dec[APP_OFF + 0x08B02:APP_OFF + 0x08B06] == bytes.fromhex('bfea6dcb')
+    assert dec[APP_OFF + 0x0A678:APP_OFF + 0x0A67C] == bytes.fromhex('42384338')
     assert dec[APP_OFF + 0x44888:APP_OFF + 0x4488A] == bytes.fromhex('4129')
     assert dec[APP_OFF + 0x451C8:APP_OFF + 0x451CC] == bytes.fromhex('c0eb0a60')
     assert all(b == 0xFF for b in payload[0x4000 + TAIL_DEC_OFF:0x4000 + TAIL_END])
 
-    # Apply BT polling rate patch
+    # Apply BT polling rate & HCI sniff interval patches
     rate_cfg = {
         67:  (bytes.fromhex('4129'), bytes.fromhex('c0eb0a60')),  # 600/9 = 66.7Hz (15.0ms, stock)
         120: (bytes.fromhex('4125'), bytes.fromhex('c0eb0860')),  # 600/5 = 120Hz  (8.33ms)
         150: (bytes.fromhex('4124'), bytes.fromhex('c0eb0760')),  # 600/4 = 150Hz  (6.67ms)
+        200: (bytes.fromhex('4123'), bytes.fromhex('c0eb0760')),  # 600/3 = 200Hz  (5.00ms)
+        300: (bytes.fromhex('4122'), bytes.fromhex('c0eb0760')),  # 600/2 = 300Hz  (3.33ms)
     }
     div_insn, macro_insn = rate_cfg[args.bt_rate]
     dec[APP_OFF + 0x44888:APP_OFF + 0x4488A] = div_insn
     dec[APP_OFF + 0x451C8:APP_OFF + 0x451CC] = macro_insn
     print(f'BT polling rate:     {args.bt_rate} Hz (RAM 0x00d14={div_insn.hex()}, 0x01654={macro_insn.hex()})')
+
+    sniff_insn = bytes([0x42, 0x20 + args.bt_sniff, 0x43, 0x20 + args.bt_sniff])
+    dec[APP_OFF + 0x0A678:APP_OFF + 0x0A67C] = sniff_insn
+    print(f'BT HCI sniff:        {args.bt_sniff} slots ({args.bt_sniff * 0.625:.2f} ms, app+0x0a678={sniff_insn.hex()})')
 
     # Apply Xbox BT patches
     dec[APP_OFF + 0x18E4C:APP_OFF + 0x18E4C + 24] = b'Xbox Wireless Controller'
