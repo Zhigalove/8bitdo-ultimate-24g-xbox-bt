@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-Build custom Xbox One S Classic BT (045E:02FD, FW 4.8+) firmware for
+Build custom Xbox One S Classic BT (XInput) firmware for
 8BitDo Ultimate 2.4G Wireless Controller (model 81HA_G, PID 0x3012, stock v2.04).
 
-What this patch does:
+Profiles:
+- 02e0 (default, recommended): Xbox One S Classic BT (045E:02E0, 306-byte descriptor,
+  same compact 10-button layout used by 8BitDo Pro 2 / SN30 Pro+). Works natively with
+  Windows 10/11 XInput, macOS/iOS GameController, Steam, Android, Linux xpadneo, AND
+  older Unity/SDL2 games (such as Moonlighter on macOS) that read raw HID buttons 1..10.
+- 02fd (optional): Xbox One S FW 4.8+ (045E:02FD, 334-byte descriptor, sparse 15-button
+  layout + Consumer AC Back/Home).
+
+Features:
 - Mode X (2.4G dongle / USB XInput): completely untouched.
-- Mode D (Bluetooth): replaces stock DInput (2DC8:3012) with Xbox One S Classic BT
-  (045E:02FD, 334-byte HID descriptor):
-  * Native XInput over Bluetooth on Windows 10/11 (built-in xinputhid.sys)
-  * Native Xbox One controller support on macOS, iOS, iPadOS, Android, Linux, Steam
-  * Full 16-bit sticks with exact 0x8000 center for raw rest values 511/512 and
-    full 0x0000..0xFFFF travel (preserving 8BitDo's native hardware drift correction
-    and calibration without extra deadzone)
-  * Full 10-bit analog triggers (LT / RT)
-  * Xbox / Home button reported both in Report 0x01 (Button 13) and Report 0x02 (AC Home)
-  * Dual rumble motors via Output Report 0x03
-  * Native Xbox battery status (Report 0x04, 0x88..0x8B), sent strictly on connect
-    and on actual charge-level change (zero skipped gameplay frames)
+- Mode D (Bluetooth): full 16-bit calibrated sticks (exact 0x8000 center for raw 511/512,
+  full 0x0000..0xFFFF travel, zero added deadzone), 10-bit analog triggers (LT/RT),
+  Xbox/Home button (Report 0x02), dual rumble motors (Output Report 0x03), native battery
+  status (Report 0x04, sent strictly on connect and on charge-level change — zero skipped
+  gameplay frames), selectable BT polling rate (67 / 120 / 150 Hz).
 - USB 2DC8:3012 protocol and 8BitDo Ultimate Software profiles (back paddles P1/P2,
   macros, curves) remain intact.
 - Bootloader (uboot.boot, 0x0000..0x3fff) and root JLFS directory are never modified.
@@ -48,7 +49,7 @@ SFC_KEY = 0x2F1B
 TAIL_DEC_OFF = 0x52AB8
 TAIL_END = 0x53000
 
-SDP_DEC_OFF = TAIL_DEC_OFF          # XIP 0x01e52ab8 (589B -> ends 0x52d05)
+SDP_DEC_OFF = TAIL_DEC_OFF          # XIP 0x01e52ab8 (561B for 02e0 / 589B for 02fd)
 SEND_FN_OFF = 0x52D10               # XIP 0x01e52d10
 RUMBLE_FN_OFF = 0x52EC0             # XIP 0x01e52ec0
 
@@ -92,8 +93,30 @@ def jl_sfc_crypt(buf: bytes, start_flash_off: int = 0x4000, key: int = SFC_KEY) 
 
 
 # ---------------------------------------------------------------------------
-# Official Xbox One S Classic BT FW 4.8+ (045E:02FD) HID Report Descriptor (334B)
+# Official Xbox One S Classic BT HID Report Descriptors
 # ---------------------------------------------------------------------------
+# 045E:02E0 (306 bytes) — compact 10-button layout (same as Xbox One S Windows mode & 8BitDo Pro 2)
+XBOX_02E0_DESC = bytes.fromhex(
+    '05010905a10185010901a10009300931150027ff'
+    'ff0000950275108102c00901a100093309341500'
+    '27ffff0000950275108102c005010932150026ff'
+    '039501750a810215002500750695018103050109'
+    '35150026ff039501750a81021500250075069501'
+    '810305010939150125083500463b016614007504'
+    '9501814275049501150025003500450065008103'
+    '05091901290a150025017501950a810215002500'
+    '750695018103050109808502a100098515002501'
+    '95017501810215002500750795018103c0050f09'
+    '218503a102099715002501750495019102150025'
+    '0075049501910309701500256475089504910209'
+    '50660110550e150026ff0075089501910209a715'
+    '0026ff0075089501910265005500097c150026ff'
+    '00750895019102c0850405060920150026ff0075'
+    '0895018102c0'
+)
+assert len(XBOX_02E0_DESC) == 306
+
+# 045E:02FD (334 bytes) — Xbox One S FW 4.8+ sparse 15-button layout
 XBOX_02FD_DESC = bytes.fromhex(
     '05010905a10185010901a10009300931150027ff'
     'ff0000950275108102c00901a100093209351500'
@@ -395,7 +418,7 @@ class Asm:
         return '\n'.join(out)
 
 
-def assemble_patches(pi32v2isa, tbl):
+def assemble_patches(pi32v2isa, tbl, profile: str):
     by_id = {i.id: i for i in tbl.insns}
     pop_id = 'pop.pc_rl'
     sp_add_r = 'add.r_sp_i'
@@ -410,11 +433,11 @@ def assemble_patches(pi32v2isa, tbl):
 
     # ---------- 1. xbox_bt_send_report @ SEND_FN_OFF (0x01e52d10) ----------
     # Strictly ONE hid_l2cap_send() per tick:
-    # - Disconnected (cid==0): resets prev_bat=0xFF so next connect immediately reports battery.
+    # - Disconnected (cid==0): resets prev_guide=0 and prev_bat=0xFF for clean reconnect.
     # - Priority 1: Report 0x02 (3B: A1 02 guide) on Xbox/Home edge change.
     # - Priority 2: Report 0x04 (3B: A1 04 0x88..0x8B) ONLY on connect (prev_bat==0xFF)
-    #   or when sampled battery level actually changes (0 skipped gameplay frames otherwise!).
-    # - Priority 3: Report 0x01 (18B: A1 01 lx ly rx ry lt rt hat btn_lo btn_hi ac_back).
+    #   or when sampled battery level actually changes (0 skipped gameplay frames otherwise).
+    # - Priority 3: Report 0x01 (17B exact for 02e0; 18B exact for 02fd).
     a = Asm(pi32v2isa, tbl, XIP_BASE + SEND_FN_OFF)
     a.op('push.rets_rl', l=7)
     a.op('add.sp_i', n=-24)
@@ -426,15 +449,19 @@ def assemble_patches(pi32v2isa, tbl):
     a.op('mov.rr', x=6, y=0)                    # r6 = interrupt_cid (PSM 0x13)
     a.op('li.u32', r=7, n=ADDR_STATE_RAM)       # r7 = 0x1680 (+0 prev_guide, +1 prev_bat, +2 bat_cnt)
 
-    # If disconnected (cid==0), reset prev_bat=0xFF for next connect and exit
+    # If disconnected (cid==0), reset prev_guide=0, prev_bat=0xFF, bat_cnt=128 (~2s delay on connect)
     a.rel(cmp_bne_ri, 'n', 'connected', r=6, i=0)
+    a.op('li.u8', r=0, n=0)
+    a.op('st.b', d=0, b=7, n=0)
     a.op('li.u8', r=0, n=0xFF)
     a.op('st.b', d=0, b=7, n=1)
+    a.op('li.u8', r=0, n=128)
+    a.op('st.b', d=0, b=7, n=2)
     a.rel('goto.l', 'n', 'exit')
 
     a.label('connected')
 
-    # --- Priority 1: Report 0x02 (Consumer AC Home / Xbox button) on edge ---
+    # --- Priority 1: Report 0x02 (Xbox / Home button) on edge ---
     a.op('lsr.rri', d=0, s=5, n=17)
     a.op(and_ri, r=0, s=0, n=1)                 # r0 = current guide (0/1)
     a.op('ld.bu', d=1, b=7, n=0)                # r1 = prev_guide
@@ -451,15 +478,13 @@ def assemble_patches(pi32v2isa, tbl):
     a.rel('call.l', 'n', ADDR_HID_SEND)
     a.rel('goto.l', 'n', 'exit')
 
-    # --- Priority 2: Report 0x04 (Battery) ONLY on connect or level change ---
+    # --- Priority 2: Report 0x04 (Battery) ~2s after connect, then ONLY on level change ---
     a.label('check_bat')
-    a.op('ld.bu', d=0, b=7, n=2)                # bat_cnt
+    a.op('ld.bu', d=0, b=7, n=2)                # bat_cnt (starts at 128 on connect -> wraps in ~2s)
     a.op(add_i_self, d=0, s=0, n=1)
     a.op('st.b', d=0, b=7, n=2)
     a.op('ext.b0.u', d=0, s=0)
-    a.rel('beqz', 'n', 'sample_bat', r=0)       # sample once every 256 ticks (~3.8s)
-    a.op('ld.bu', d=1, b=7, n=1)                # prev_bat (0xFF on connect)
-    a.rel(cmp_bne_ri, 'n', 'do_rep1', r=1, i=0xFF)
+    a.rel('bnez', 'n', 'do_rep1', r=0)          # fast path: 255/256 ticks skip straight to Report 0x01!
 
     a.label('sample_bat')
     a.rel('call.l', 'n', ADDR_BAT_PERCENT)      # r0 = 0..100
@@ -473,8 +498,8 @@ def assemble_patches(pi32v2isa, tbl):
 
     a.label('cmp_bat')
     a.op('ld.bu', d=0, b=7, n=1)                # r0 = prev_bat
-    a.rel(cmp_beq_rr, 'n', 'do_rep1', r=1, s=0) # unchanged -> send Report 0x01 (0 skipped frames!)
-    a.op('st.b', d=1, b=7, n=1)                 # save new battery level
+    a.rel(cmp_beq_rr, 'n', 'do_rep1', r=1, s=0) # unchanged -> send Report 0x01 (0 skipped frames)
+    a.op('st.b', d=1, b=7, n=1)
     a.op('li.u8', r=0, n=0xA1)
     a.op('st.b.sp.l', n=0, r=0)
     a.op('li.u8', r=0, n=0x04)
@@ -486,7 +511,7 @@ def assemble_patches(pi32v2isa, tbl):
     a.rel('call.l', 'n', ADDR_HID_SEND)
     a.rel('goto.l', 'n', 'exit')
 
-    # --- Priority 3: Report 0x01 (18 bytes exact for 045E:02FD) ---
+    # --- Priority 3: Report 0x01 ---
     a.label('do_rep1')
     a.op('li.u8', r=0, n=0xA1)
     a.op('st.b.sp.l', n=0, r=0)
@@ -530,45 +555,77 @@ def assemble_patches(pi32v2isa, tbl):
     a.op(ld_bu_idx, r=0, s=1, t=0)
     a.op('st.b.sp.l', n=14, r=0)
 
-    # Buttons low byte (sp+15, 045E:02FD sparse bitmap)
-    a.op('li.u8', r=0, n=0)
-    for i, (src_bit, dst_bit) in enumerate([
-        (0x2000, 0x01),  # A
-        (0x1000, 0x02),  # B
-        (0x0010, 0x08),  # X
-        (0x0020, 0x10),  # Y
-        (0x0400, 0x40),  # LB
-        (0x0800, 0x80),  # RB
-    ]):
-        lbl = f'blo_{i}'
-        a.rel('beq.and.ri', 'm', lbl, r=5, n=src_bit)
-        a.op(or_ri, r=0, s=0, n=dst_bit)
-        a.label(lbl)
-    a.op('st.b.sp.l', n=15, r=0)
+    if profile == '02e0':
+        # Compact 10-button bitmap (045E:02E0):
+        # sp+15: A(0x01), B(0x02), X(0x04), Y(0x08), LB(0x10), RB(0x20), View(0x40), Menu(0x80)
+        a.op('li.u8', r=0, n=0)
+        for i, (src_bit, dst_bit) in enumerate([
+            (0x2000, 0x01),  # A
+            (0x1000, 0x02),  # B
+            (0x0010, 0x04),  # X
+            (0x0020, 0x08),  # Y
+            (0x0400, 0x10),  # LB
+            (0x0800, 0x20),  # RB
+            (0x0008, 0x40),  # View / Select
+            (0x0001, 0x80),  # Menu / Start
+        ]):
+            lbl = f'blo_{i}'
+            a.rel('beq.and.ri', 'm', lbl, r=5, n=src_bit)
+            a.op(or_ri, r=0, s=0, n=dst_bit)
+            a.label(lbl)
+        a.op('st.b.sp.l', n=15, r=0)
 
-    # Buttons high byte (sp+16, 045E:02FD sparse bitmap)
-    a.op('li.u8', r=0, n=0)
-    for i, (src_bit, dst_bit) in enumerate([
-        (0x00001, 0x08),  # Menu / Start (bit 11)
-        (0x20000, 0x10),  # Xbox / Home  (bit 12)
-        (0x00002, 0x20),  # L3           (bit 13)
-        (0x00004, 0x40),  # R3           (bit 14)
-    ]):
-        lbl = f'bhi_{i}'
-        a.rel('beq.and.ri', 'm', lbl, r=5, n=src_bit)
-        a.op(or_ri, r=0, s=0, n=dst_bit)
-        a.label(lbl)
-    a.op('st.b.sp.l', n=16, r=0)
+        # sp+16: L3(0x01), R3(0x02)
+        a.op('li.u8', r=0, n=0)
+        for i, (src_bit, dst_bit) in enumerate([
+            (0x0002, 0x01),  # L3
+            (0x0004, 0x02),  # R3
+        ]):
+            lbl = f'bhi_{i}'
+            a.rel('beq.and.ri', 'm', lbl, r=5, n=src_bit)
+            a.op(or_ri, r=0, s=0, n=dst_bit)
+            a.label(lbl)
+        a.op('st.b.sp.l', n=16, r=0)
+        rep1_len = 17  # exact: A1 + 01 + 15B payload
+    else:
+        # Sparse 15-button bitmap + AC Back (045E:02FD)
+        a.op('li.u8', r=0, n=0)
+        for i, (src_bit, dst_bit) in enumerate([
+            (0x2000, 0x01),  # A
+            (0x1000, 0x02),  # B
+            (0x0010, 0x08),  # X
+            (0x0020, 0x10),  # Y
+            (0x0400, 0x40),  # LB
+            (0x0800, 0x80),  # RB
+        ]):
+            lbl = f'blo_{i}'
+            a.rel('beq.and.ri', 'm', lbl, r=5, n=src_bit)
+            a.op(or_ri, r=0, s=0, n=dst_bit)
+            a.label(lbl)
+        a.op('st.b.sp.l', n=15, r=0)
 
-    # Byte 17 (sp+17): Consumer AC Back (View / Select = raw 0x0008 -> bit 0)
-    a.op('lsr.rri', d=0, s=5, n=3)
-    a.op(and_ri, r=0, s=0, n=1)
-    a.op('st.b.sp.l', n=17, r=0)
+        a.op('li.u8', r=0, n=0)
+        for i, (src_bit, dst_bit) in enumerate([
+            (0x00001, 0x08),  # Menu / Start
+            (0x20000, 0x10),  # Xbox / Home
+            (0x00002, 0x20),  # L3
+            (0x00004, 0x40),  # R3
+        ]):
+            lbl = f'bhi_{i}'
+            a.rel('beq.and.ri', 'm', lbl, r=5, n=src_bit)
+            a.op(or_ri, r=0, s=0, n=dst_bit)
+            a.label(lbl)
+        a.op('st.b.sp.l', n=16, r=0)
 
-    # Send Report 0x01 (exact 18 bytes)
+        a.op('lsr.rri', d=0, s=5, n=3)
+        a.op(and_ri, r=0, s=0, n=1)
+        a.op('st.b.sp.l', n=17, r=0)
+        rep1_len = 18  # exact: A1 + 01 + 16B payload
+
+    # Send Report 0x01
     a.op('mov.rr', x=0, y=6)
     a.op(sp_add_r, r=1, n=0)
-    a.op('li.u8', r=2, n=18)
+    a.op('li.u8', r=2, n=rep1_len)
     a.rel('call.l', 'n', ADDR_HID_SEND)
 
     a.label('exit')
@@ -671,7 +728,7 @@ def download_stock_v204(dest: Path) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Patch official 8BitDo Ultimate 2.4G (81HA_G) v2.04 firmware to add Xbox One S Classic BT (045E:02FD) in D mode.'
+        description='Patch official 8BitDo Ultimate 2.4G (81HA_G) v2.04 firmware to add Xbox One S Classic BT in D mode.'
     )
     parser.add_argument('--input', '-i', type=Path, default=Path('ultimate_24g_v2.04.dat'),
                         help='Path to official stock v2.04 .dat file')
@@ -681,6 +738,10 @@ def main():
                         help='Download official v2.04 stock firmware from dl.8bitdo.com into --input')
     parser.add_argument('--pi32v2-dir', type=Path, default=Path('pi32v2-isa'),
                         help='Path to jvitkauskas/pi32v2-isa checkout')
+    parser.add_argument('--profile', choices=['02e0', '02fd'], default='02e0',
+                        help='Xbox BT profile: 02e0 (compact 10-btn, max compatibility incl. Unity/macOS, default) or 02fd (FW 4.8+ sparse 15-btn)')
+    parser.add_argument('--bt-rate', type=int, choices=[67, 120, 150], default=150,
+                        help='Bluetooth HID polling rate in Hz (stock=67, Xbox-like=120, fast=150; default: 150)')
     parser.add_argument('--disasm', action='store_true',
                         help='Print full disassembly of generated patch functions')
     args = parser.parse_args()
@@ -709,20 +770,25 @@ def main():
     sys.path.insert(0, str(args.pi32v2_dir))
     import pi32v2isa  # noqa: E402
 
-    verify_hid_desc(XBOX_02FD_DESC)
-    sdp = build_xbox_hid_sdp(XBOX_02FD_DESC)
+    desc = XBOX_02E0_DESC if args.profile == '02e0' else XBOX_02FD_DESC
+    bt_pid = 0x02E0 if args.profile == '02e0' else 0x02FD
+
+    verify_hid_desc(desc)
+    sdp = build_xbox_hid_sdp(desc)
     assert verify_sdp(sdp, 0) == len(sdp)
     assert SDP_DEC_OFF + len(sdp) <= SEND_FN_OFF
 
     tbl = pi32v2isa.load()
-    send_code, send_asm, rumble_code, rumble_asm, hook_ram_send, hook_rumble, hook_sdp_ptr = assemble_patches(pi32v2isa, tbl)
+    send_code, send_asm, rumble_code, rumble_asm, hook_ram_send, hook_rumble, hook_sdp_ptr = assemble_patches(
+        pi32v2isa, tbl, args.profile
+    )
     assert SEND_FN_OFF + len(send_code) <= RUMBLE_FN_OFF, (
         f'send_code overlaps RUMBLE_FN_OFF ({hex(SEND_FN_OFF + len(send_code))} > {hex(RUMBLE_FN_OFF)})'
     )
     assert RUMBLE_FN_OFF + len(rumble_code) <= TAIL_END
 
     print(f'Verified stock v2.04 SHA-256: {actual_sha}')
-    print(f'HID descriptor:      {len(XBOX_02FD_DESC)} bytes (045E:02FD)')
+    print(f'BT profile:          045E:{bt_pid:04X} ({len(desc)}B HID descriptor)')
     print(f'BT HID SDP record:   {len(sdp)} bytes ({hex(SDP_DEC_OFF)}..{hex(SDP_DEC_OFF + len(sdp))})')
     print(f'xbox_bt_send_report: {len(send_code)} bytes ({hex(SEND_FN_OFF)}..{hex(SEND_FN_OFF + len(send_code))})')
     print(f'xbox_bt_rumble_hook: {len(rumble_code)} bytes ({hex(RUMBLE_FN_OFF)}..{hex(RUMBLE_FN_OFF + len(rumble_code))})')
@@ -747,16 +813,29 @@ def main():
     assert dec[APP_OFF + 0x47E6E:APP_OFF + 0x47E70] == b'\x01\x00'
     assert dec[APP_OFF + 0x0B284:APP_OFF + 0x0B28A] == bytes.fromhex('c0ffec4ae201')
     assert dec[APP_OFF + 0x08B02:APP_OFF + 0x08B06] == bytes.fromhex('bfea6dcb')
+    assert dec[APP_OFF + 0x44888:APP_OFF + 0x4488A] == bytes.fromhex('4129')
+    assert dec[APP_OFF + 0x451C8:APP_OFF + 0x451CC] == bytes.fromhex('c0eb0a60')
     assert all(b == 0xFF for b in payload[0x4000 + TAIL_DEC_OFF:0x4000 + TAIL_END])
 
-    # Apply patches
+    # Apply BT polling rate patch
+    rate_cfg = {
+        67:  (bytes.fromhex('4129'), bytes.fromhex('c0eb0a60')),  # 600/9 = 66.7Hz (15.0ms, stock)
+        120: (bytes.fromhex('4125'), bytes.fromhex('c0eb0860')),  # 600/5 = 120Hz  (8.33ms)
+        150: (bytes.fromhex('4124'), bytes.fromhex('c0eb0760')),  # 600/4 = 150Hz  (6.67ms)
+    }
+    div_insn, macro_insn = rate_cfg[args.bt_rate]
+    dec[APP_OFF + 0x44888:APP_OFF + 0x4488A] = div_insn
+    dec[APP_OFF + 0x451C8:APP_OFF + 0x451CC] = macro_insn
+    print(f'BT polling rate:     {args.bt_rate} Hz (RAM 0x00d14={div_insn.hex()}, 0x01654={macro_insn.hex()})')
+
+    # Apply Xbox BT patches
     dec[APP_OFF + 0x18E4C:APP_OFF + 0x18E4C + 24] = b'Xbox Wireless Controller'
     dec[APP_OFF + 0x47E62:APP_OFF + 0x47E64] = struct.pack('>H', 0x045E)
-    dec[APP_OFF + 0x47E68:APP_OFF + 0x47E6A] = struct.pack('>H', 0x02FD)
+    dec[APP_OFF + 0x47E68:APP_OFF + 0x47E6A] = struct.pack('>H', bt_pid)
     dec[APP_OFF + 0x47E6E:APP_OFF + 0x47E70] = struct.pack('>H', 0x0903)
     dec[APP_OFF + 0x0B284:APP_OFF + 0x0B28A] = hook_sdp_ptr
     dec[APP_OFF + 0x451CC:APP_OFF + 0x451CC + 8] = hook_ram_send
-    dec[APP_OFF + 0x43B74 + 0x1680:APP_OFF + 0x43B74 + 0x1684] = bytes([0x00, 0xFF, 0x00, 0x00])
+    dec[APP_OFF + 0x43B74 + 0x1680:APP_OFF + 0x43B74 + 0x1684] = bytes([0x00, 0xFF, 128, 0x00])
     dec[APP_OFF + 0x08B02:APP_OFF + 0x08B02 + 4] = hook_rumble
     dec[SDP_DEC_OFF:SDP_DEC_OFF + len(sdp)] = sdp
     dec[SEND_FN_OFF:SEND_FN_OFF + len(send_code)] = send_code

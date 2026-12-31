@@ -11,18 +11,22 @@ This patch transforms the controller into:
 | Rear Switch | Transport | Behavior |
 |---|---|---|
 | **X** | 2.4G Dongle / USB | **Unchanged** — stock XInput |
-| **D** | Bluetooth (Classic BT BR/EDR) | **Xbox Wireless Controller (`045E:02FD`, Model 1708 FW 4.8+)** |
+| **D** | Bluetooth (Classic BT BR/EDR) | **Xbox Wireless Controller (`045E:02E0` default, or `--profile 02fd`)** |
 
 ### Bluetooth (`D` mode) features
 - **Cross-platform native support:**
   - **Windows 10 / 11:** native XInput over Bluetooth via built-in `xinputhid.sys` (no third-party drivers needed)
   - **macOS / iOS / iPadOS:** native `GameController.framework` (`Xbox One`, battery, haptics)
   - **Android 9+ / Linux (`xpadneo` / `hid-microsoft`) / Steam:** native Xbox Wireless Controller layout
+  - **Two selectable profiles (`--profile 02e0` default / `02fd` optional):**
+    - `02e0` (default): compact 10-button layout (identical to Xbox One S Windows mode and 8BitDo Pro 2) — best compatibility across Windows, macOS, Steam, and older Unity/SDL2 games
+    - `02fd`: Xbox One S FW 4.8+ sparse 15-button layout + Consumer AC Back/Home
 - **Full 10-bit analog triggers (`LT` / `RT`):** `0..1023` smooth travel
 - **Calibrated 16-bit sticks:** preserves 8BitDo's native hardware drift correction and calibration (raw rest `511/512` maps to exact `0x8000` center with zero added deadzone; full `0x0000..0xFFFF` range)
-- **Xbox / Home button:** reported both in `Report 0x01` (Button 13) and `Report 0x02` (`Consumer AC Home`)
+- **Xbox / Home button:** dedicated `Report 0x02` sent on its own L2CAP tick, with state cleanly reset on disconnect
 - **Dual rumble motors:** mapped from Xbox `Output Report 0x03` to the controller's left (strong) and right (weak) motors
-- **Native battery indicator:** `Report 0x04` (`0x88..0x8B`), sent strictly on Bluetooth connect and on real charge-level change (zero skipped gameplay frames)
+- **Native battery indicator:** `Report 0x04` (`0x88..0x8B`), sent ~2 seconds after Bluetooth connect (once host drivers finish initializing) and thereafter strictly on charge-level change (zero skipped gameplay frames)
+- **Configurable BT polling rate (`--bt-rate 67|120|150`, default `150`):** raises the `Timer0` BT divider from stock `9` (66.7 Hz) to `4` (150 Hz) / `5` (120 Hz). Because the firmware gates sends on `hci_can_send_acl_packet_now()`, hosts with fast ACL intervals (Windows/Linux) benefit from higher polling rates while hosts enforcing 15 ms ACL slots (macOS) stay jitter-free.
 - **8BitDo Ultimate Software compatible:** USB `2DC8:3012` protocol, profiles, back paddles (`P1`/`P2`), macros, and curves remain fully intact (applied before the BT packer). **Do not run firmware updates from 8BitDo Ultimate Software**, or it will overwrite the custom firmware with stock.
 
 ## Supported Hardware

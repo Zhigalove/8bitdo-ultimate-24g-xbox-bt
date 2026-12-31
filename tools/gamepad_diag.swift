@@ -24,8 +24,11 @@ var rawLastRep1 = [UInt8]()
 var rawRep1Count = 0
 
 let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-let match: [String: Any] = [kIOHIDVendorIDKey: 0x045E, kIOHIDProductIDKey: 0x02FD]
-IOHIDManagerSetDeviceMatching(mgr, match as CFDictionary)
+let matches: [[String: Any]] = [
+    [kIOHIDVendorIDKey: 0x045E, kIOHIDProductIDKey: 0x02E0],
+    [kIOHIDVendorIDKey: 0x045E, kIOHIDProductIDKey: 0x02FD],
+]
+IOHIDManagerSetDeviceMatchingMultiple(mgr, matches as CFArray)
 IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
 var hidBuf = [UInt8](repeating: 0, count: 64)
 if let devs = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>, let dev = devs.first {
@@ -33,11 +36,11 @@ if let devs = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>, let dev = devs.
         if reportID == 2 {
             rawRid2Count += 1
             let v = len >= 2 ? report[1] : 0
-            print("  [RAW HID] Report 0x02 (AC Home) val=\(v)")
-        } else if reportID == 1 && len >= 17 {
+            print("  [RAW HID] Report 0x02 (Guide/Home) val=\(v)")
+        } else if reportID == 1 && len >= 16 {
             rawRep1Count += 1
             rawLastRep1 = Array(UnsafeBufferPointer(start: report, count: Int(len)))
-            if (report[15] & 0x10) != 0 && !rawBtn13Seen {
+            if len >= 17 && (report[15] & 0x10) != 0 && !rawBtn13Seen {
                 rawBtn13Seen = true
                 print("  [RAW HID] Report 0x01 Button 13 (Xbox/Home bit 0x10) pressed!")
             }
@@ -133,7 +136,7 @@ print(String(format: "RESTING NOW (GC):  L=(%.5f, %.5f) R=(%.5f, %.5f) LT=%.4f R
              gp.leftThumbstick.xAxis.value, gp.leftThumbstick.yAxis.value,
              gp.rightThumbstick.xAxis.value, gp.rightThumbstick.yAxis.value,
              gp.leftTrigger.value, gp.rightTrigger.value))
-if rawLastRep1.count >= 17 {
+if rawLastRep1.count >= 16 {
     let lx = UInt16(rawLastRep1[1]) | (UInt16(rawLastRep1[2]) << 8)
     let ly = UInt16(rawLastRep1[3]) | (UInt16(rawLastRep1[4]) << 8)
     let rx = UInt16(rawLastRep1[5]) | (UInt16(rawLastRep1[6]) << 8)
